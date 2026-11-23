@@ -2,13 +2,22 @@ import { readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import pkg from "@napi-rs/canvas";
-const { createCanvas, registerFont } = pkg;
+const { createCanvas, GlobalFonts } = pkg;
 import ffmpegStatic from "ffmpeg-static";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { execFileSync } from "node:child_process";
 
 const FRONT_MATTER = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/;
+
+GlobalFonts.registerFromPath(
+	path.resolve("assets/fonts/Tajawal-Regular.ttf"),
+	"Tajawal",
+);
+GlobalFonts.registerFromPath(
+	path.resolve("assets/fonts/Cinzel-SemiBold.ttf"),
+	"Cinzel",
+);
 
 async function main() {
 	const audioPath = path.resolve("output/essay1.mp3");
@@ -147,119 +156,234 @@ async function main() {
 		stdio: ["pipe", "inherit", "inherit"],
 	});
 
+	const SAMPLE_RATE = 44100;
+	const BANDS = 24;
+	const BAR_GAP = 8;
+	const FFT_SIZE = 2048;
+	const MIN_HZ = 80;
+	const MAX_HZ = 8000;
+	const DYNAMIC_RANGE_DB = 50;
+	const DECAY = 0.82;
+
+	const GOLD = "#E3C27A";
+	const CREAM = "#EFE6D2";
+	const NIGHT = "rgba(10, 12, 28, 0.85)";
+
+	function magnitudes(frame) {
+		const n = frame.length;
+		const re = Float64Array.from(frame);
+		const im = new Float64Array(n);
+		for (let i = 1, j = 0; i < n; i++) {
+			let bit = n >> 1;
+			for (; j & bit; bit >>= 1) j ^= bit;
+			j ^= bit;
+			if (i < j) {
+				[re[i], re[j]] = [re[j], re[i]];
+				[im[i], im[j]] = [im[j], im[i]];
+			}
+		}
+		for (let len = 2; len <= n; len <<= 1) {
+			const angle = (-2 * Math.PI) / len;
+			for (let i = 0; i < n; i += len) {
+				for (let k = 0; k < len / 2; k++) {
+					const wr = Math.cos(angle * k);
+					const wi = Math.sin(angle * k);
+					const a = i + k;
+					const b = a + len / 2;
+					const tr = re[b] * wr - im[b] * wi;
+					const ti = re[b] * wi + im[b] * wr;
+					re[b] = re[a] - tr;
+					im[b] = im[a] - ti;
+					re[a] += tr;
+					im[a] += ti;
+				}
+			}
+		}
+		const mags = new Float64Array(n / 2);
+		for (let i = 0; i < n / 2; i++) mags[i] = Math.hypot(re[i], im[i]);
+		return mags;
+	}
+
+	function bandEdges() {
+		const binHz = SAMPLE_RATE / FFT_SIZE;
+		return Array.from({ length: BANDS + 1 }, (_, i) =>
+			Math.round((MIN_HZ * (MAX_HZ / MIN_HZ) ** (i / BANDS)) / binHz),
+		);
+	}
+
+	function analyzeFrames(audioSamples, frameCount) {
+		const window = Float64Array.from(
+			{ length: FFT_SIZE },
+			(_, i) => 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (FFT_SIZE - 1)),
+		);
+		const edges = bandEdges();
+		const frameBuf = new Float64Array(FFT_SIZE);
+
+		const decibels = [];
+		for (let f = 0; f < frameCount; f++) {
+			const start = Math.round((f * SAMPLE_RATE) / fps) - FFT_SIZE / 2;
+			for (let i = 0; i < FFT_SIZE; i++) {
+				frameBuf[i] = (audioSamples[start + i] ?? 0) * window[i];
+			}
+			const mags = magnitudes(frameBuf);
+			decibels.push(
+				Array.from({ length: BANDS }, (_, b) => {
+					const lo = edges[b];
+					const hi = Math.max(edges[b + 1], lo + 1);
+					let sum = 0;
+					for (let i = lo; i < hi; i++) sum += mags[i];
+					return 20 * Math.log10(sum / (hi - lo) + 1e-9);
+				}),
+			);
+		}
+
+		const sorted = decibels.flat().sort((a, b) => a - b);
+		const peak = sorted[Math.floor(sorted.length * 0.995)] ?? 0;
+		let previous = new Array(BANDS).fill(0);
+		return decibels.map((bands) => {
+			previous = bands.map((db, b) => {
+				const level = Math.min(
+					1,
+					Math.max(0, (db - (peak - DYNAMIC_RANGE_DB)) / DYNAMIC_RANGE_DB),
+				);
+				return Math.max(level ** 1.5, previous[b] * DECAY);
+			});
+			return previous;
+		});
+	}
+
+	function drawMirroredBars(context, levels, box) {
+		const barCount = BANDS * 2;
+		const barWidth = (box.width - BAR_GAP * (barCount - 1)) / barCount;
+		const centerY = box.y + box.height / 2;
+		const maxHalf = box.height / 2 - 24;
+		const minHalf = barWidth / 2;
+
+		context.fillStyle = GOLD;
+		context.shadowColor = GOLD;
+		context.shadowBlur = 18;
+
+		for (let i = 0; i < barCount; i++) {
+			const band = i < BANDS ? BANDS - 1 - i : i - BANDS;
+			const half = minHalf + levels[band] * (maxHalf - minHalf);
+			context.beginPath();
+			context.roundRect(
+				box.x + i * (barWidth + BAR_GAP),
+				centerY - half,
+				barWidth,
+				half * 2,
+				barWidth / 2,
+			);
+			context.fill();
+		}
+
+		context.shadowBlur = 0;
+	}
+
+	const frameLevels = analyzeFrames(samples, totalFrames);
+	const vizBox = { x: 60, y: 750, width: width - 120, height: 420 };
+
 	const canvas = createCanvas(width, height);
 	const ctx = canvas.getContext("2d");
-
-	const numBands = 24;
-	const previousLevels = new Array(numBands).fill(0);
-	const DECAY = 0.93; // Factor de suavizado para que bajen suavemente
 
 	// 2. Bucle de renderizado por cada fotograma
 	for (let frame = 0; frame < totalFrames; frame++) {
 		const time = frame / fps;
 
-		// Calcular la sección de muestras de audio correspondientes a este fotograma
-		const centerSampleIndex = Math.floor(time * 44100);
-		const windowSize = 2048;
+		const levels = frameLevels[frame] ?? new Array(BANDS).fill(0);
 
-		// Fondo oscuro elegante
-		ctx.fillStyle = "#1e1318";
+		// Fondo con degradado vertical: 70% oscuro (#2C0F12) abajo y transición al claro (#6B1E23) arriba
+		const bgGradient = ctx.createLinearGradient(0, height, 0, 0);
+		bgGradient.addColorStop(0, "#2C0F12"); // Color base (abajo)
+		bgGradient.addColorStop(0.6, "#2C0F12"); // Mantiene el 70% inferior con el tono oscuro
+		bgGradient.addColorStop(1, "#6B1E23"); // Termina con el tono claro en el 30% superior
+
+		ctx.fillStyle = bgGradient;
 		ctx.fillRect(0, 0, width, height);
 
 		// Dibujar Título y Subtítulo dinámicos extraídos de essay1.md
 		ctx.fillStyle = "#f3e7c4";
-		ctx.font = "bold 56px sans-serif";
+		ctx.font = "bold 70px Cinzel, sans-serif";
 		ctx.textAlign = "center";
-		ctx.fillText(scriptTitle, width / 2, 350);
+		ctx.fillText(scriptTitle, width / 2, 450);
 
 		ctx.fillStyle = "#d1b99a";
 		ctx.font = "italic 36px sans-serif";
-		ctx.fillText(scriptSubtitle, width / 2, 430);
+		ctx.fillText(scriptSubtitle, width / 2, 600);
 
-		// Calcular las 24 bandas de energía desde el centro hacia los extremos
-		const levels = new Array(numBands).fill(0);
+		// Dibujar las 48 barras en espejo (24 por lado) con análisis FFT
+		drawMirroredBars(ctx, levels, vizBox);
 
-		for (let i = 0; i < numBands; i++) {
-			// Hacemos que los índices centrales lean muestras muy cercanas al centro exacto,
-			// y los extremos se alejen un poco para que reaccionen con menos intensidad inicial.
-			const sampleOffset = centerSampleIndex + i * 280;
-			let localEnergy = 0;
-			let count = 0;
+		// 3. Dibujar las dos líneas delgadas arriba y abajo de las barras
+		const lineWidthTotal = 400;
+		const lineXStart = (width - lineWidthTotal) / 2;
+		const lineXEnd = width - lineXStart;
+		const barCenterY = vizBox.y + vizBox.height / 2;
+		const topDelimiterY = barCenterY - 200;
+		const bottomDelimiterY = barCenterY + 200;
 
-			for (let s = 0; s < windowSize; s++) {
-				const idx = sampleOffset + s;
-				if (idx >= 0 && idx < samples.length) {
-					localEnergy += Math.abs(samples[idx]);
-					count++;
-				}
-			}
-
-			const avgVal = count > 0 ? localEnergy / count : 0;
-
-			// AQUÍ MODIFICAS LA ALTURA:
-			// - Baja el '12' si quieres menos sensibilidad general.
-			// - Baja el '220' final para que las barras máximas no sean tan altas.
-			// Curva de atenuación cuadrática: el centro (i=0, 1, 2) tiene toda la fuerza;
-			// hacia las orillas cae mucho más rápido para que NUNCA inicien los extremos.
-			const attenuation = Math.pow(1 - i / numBands, 1.4);
-			const rawHeight = Math.min(
-				Math.max(Math.pow(avgVal * 14, 1.25) * 230 * attenuation, 14),
-				260,
-			);
-
-			previousLevels[i] = Math.max(rawHeight, previousLevels[i] * DECAY);
-			levels[i] = previousLevels[i];
-		}
-
-		// Dibujar las 48 barras en espejo (24 por lado simétricas desde el centro)
-		const barCountTotal = 48;
-		const barWidth = 10;
-		const barGap = 6;
-		const totalWidth = barCountTotal * (barWidth + barGap);
-		let startX = (width - totalWidth) / 2;
-
-		ctx.lineWidth = barWidth;
+		ctx.lineWidth = 3; // Grosor de las líneas (delgadas y elegantes)
 		ctx.lineCap = "round";
+		ctx.strokeStyle = "#e6c584"; // Mismo tono dorado de las barras
 
-		// Añadir efecto de brillo/luz dorada a las barras
-		ctx.shadowColor = "#f3e7c4";
-		ctx.shadowBlur = 15; // Intensidad del brillo estilo luz de radio
+		// Línea superior
+		ctx.beginPath();
+		ctx.moveTo(lineXStart, topDelimiterY);
+		ctx.lineTo(lineXEnd, topDelimiterY);
+		ctx.stroke();
 
-		for (let b = 0; b < barCountTotal; b++) {
-			// b = 23 y b = 24 son el centro exacto -> leen levels[0]
-			// b = 0 y b = 47 son los extremos -> leen levels[23]
-			const bandIndex = b < 24 ? 23 - b : b - 24;
-			const heightFactor = levels[bandIndex];
-
-			const xPos = startX + b * (barWidth + barGap) + barWidth / 2;
-			const yCenter = 960;
-
-			ctx.strokeStyle = "#e6c584";
-			ctx.beginPath();
-			ctx.moveTo(xPos, yCenter - heightFactor / 2);
-			ctx.lineTo(xPos, yCenter + heightFactor / 2);
-			ctx.stroke();
-		}
-
-		// Limpiar el efecto de sombra para que no afecte a los textos u otros elementos
-		ctx.shadowBlur = 0;
+		// Línea inferior
+		ctx.beginPath();
+		ctx.moveTo(lineXStart, bottomDelimiterY);
+		ctx.lineTo(lineXEnd, bottomDelimiterY);
+		ctx.stroke();
 
 		// Dibujar Subtítulos sincronizados palabra por palabra
 		const activeGroup = groups.find(
 			(g) => time >= g[0].start && time <= g[g.length - 1].end + 0.3,
 		);
 		if (activeGroup) {
-			ctx.font = "800 64px sans-serif";
+			ctx.font = "800 64px Tajawal, sans-serif";
 			ctx.textAlign = "center";
 
-			const textToDisplay = activeGroup.map((w) => w.word).join(" ");
+			// Coordenada Y donde dejaste tu subtítulo (por ejemplo, 600 o más abajo según prefieras)
+			const subY = 1350; // O el valor de Y que estés usando actualmente
 
-			ctx.strokeStyle = "#000000";
-			ctx.lineWidth = 8;
-			ctx.strokeText(textToDisplay, width / 2, 1350);
+			// Medir el ancho total del grupo para alinear las palabras una al lado de la otra
+			// O iterar dibujando cada palabra con su propio color según el tiempo 'time'
+			const wordsWithMetrics = activeGroup.map((w) => {
+				const text = w.word + " ";
+				const metrics = ctx.measureText(text);
+				return {
+					word: w,
+					text,
+					width: metrics.width,
+					start: w.start,
+					end: w.end,
+				};
+			});
 
-			ctx.fillStyle = "#f3e7c4";
-			ctx.fillText(textToDisplay, width / 2, 1350);
+			const sumWidth = wordsWithMetrics.reduce(
+				(acc, item) => acc + item.width,
+				0,
+			);
+			let startX = (width - sumWidth) / 2;
+
+			wordsWithMetrics.forEach((item) => {
+				// Determinar si la palabra actual está siendo pronunciada en este fotograma
+				const isHighlighted = time >= item.start && time <= item.end;
+
+				// Sombra o trazo negro para legibilidad
+				ctx.lineWidth = 8;
+				ctx.strokeStyle = "#000000";
+				ctx.strokeText(item.text, startX + item.width / 2, subY);
+
+				// Si está activa, se ilumina con blanco brillante o dorado intenso; si no, color tenue
+				ctx.fillStyle = isHighlighted ? "#d1b99a" : "#ffffff";
+				ctx.fillText(item.text, startX + item.width / 2, subY);
+
+				startX += item.width;
+			});
 		}
 
 		// Enviar fotograma al proceso de FFmpeg en bruto (RGBA)
