@@ -1,8 +1,8 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, writeFile, readdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import pkg from "@napi-rs/canvas";
-const { createCanvas, GlobalFonts } = pkg;
+const { createCanvas, GlobalFonts, loadImage } = pkg;
 import ffmpegStatic from "ffmpeg-static";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -20,10 +20,10 @@ GlobalFonts.registerFromPath(
 );
 
 async function main() {
-	const audioPath = path.resolve("output/essay1.mp3");
-	const alignmentPath = path.resolve("output/essay1.alignment.json");
-	const scriptPath = path.resolve("scripts/essay1.md");
-	const outputPath = path.resolve("output/essay1.mp4");
+	const audioPath = path.resolve("output/hazElTrabajo.mp3");
+	const alignmentPath = path.resolve("output/hazElTrabajo.alignment.json");
+	const scriptPath = path.resolve("scripts/hazElTrabajo.md");
+	const outputPath = path.resolve("output/hazElTrabajo.mp4");
 
 	if (!existsSync(audioPath) || !existsSync(alignmentPath)) {
 		console.error(
@@ -91,6 +91,56 @@ async function main() {
 	const height = 1920;
 	const fps = 30;
 	const totalFrames = Math.ceil(audioDuration * fps);
+
+	// --- Imágenes superiores ---
+	const IMAGE_AREA_HEIGHT = 1151; // alto de la zona de imágenes (960 = mitad exacta)
+	const CROSSFADE = 0.6; // segundos de fundido entre imágenes
+	const IMAGES_DIR = path.resolve("assets/images");
+
+	const imageFiles = existsSync(IMAGES_DIR)
+		? (await readdir(IMAGES_DIR))
+				.filter((f) => /\.(jpe?g|png|webp)$/i.test(f))
+				.sort()
+		: [];
+	const images = await Promise.all(
+		imageFiles.map((f) => loadImage(path.join(IMAGES_DIR, f))),
+	);
+	console.log(`Imágenes cargadas: ${images.length}`);
+
+	// Cortes: reparto equitativo, ajustado al final de oración más cercano
+	const sentenceEnds = words
+		.filter((w) => /[.!?…]$/.test(w.word))
+		.map((w) => w.end);
+	const boundaries = [0];
+	for (let k = 1; k < images.length; k++) {
+		const ideal = (audioDuration * k) / images.length;
+		let snapped = ideal;
+		let bestDiff = 3; // solo ajusta si hay un final de oración a menos de 3 s
+		for (const t of sentenceEnds) {
+			const d = Math.abs(t - ideal);
+			if (d < bestDiff) {
+				bestDiff = d;
+				snapped = t;
+			}
+		}
+		boundaries.push(Math.max(snapped, boundaries[k - 1] + 1));
+	}
+	boundaries.push(audioDuration);
+
+	function drawPanningImage(context, img, progress, alpha) {
+		// Cubre el alto de la zona y deja siempre al menos 15% de recorrido horizontal
+		const scale = Math.max(
+			IMAGE_AREA_HEIGHT / img.height,
+			(width * 1.15) / img.width,
+		);
+		const sw = width / scale;
+		const sh = IMAGE_AREA_HEIGHT / scale;
+		const sx = (img.width - sw) * progress;
+		const sy = (img.height - sh) / 2;
+		context.globalAlpha = alpha;
+		context.drawImage(img, sx, sy, sw, sh, 0, 0, width, IMAGE_AREA_HEIGHT);
+		context.globalAlpha = 1;
+	}
 
 	console.log(
 		"Extrayendo muestras de audio PCM para las barras de frecuencia...",
@@ -281,7 +331,7 @@ async function main() {
 	}
 
 	const frameLevels = analyzeFrames(samples, totalFrames);
-	const vizBox = { x: 60, y: 750, width: width - 120, height: 420 };
+	const vizBox = { x: 60, y: 1230, width: width - 120, height: 420 };
 
 	const canvas = createCanvas(width, height);
 	const ctx = canvas.getContext("2d");
@@ -301,42 +351,85 @@ async function main() {
 		ctx.fillStyle = bgGradient;
 		ctx.fillRect(0, 0, width, height);
 
+		if (images.length > 0) {
+			let idx = boundaries.findIndex(
+				(b, i) => time >= b && time < boundaries[i + 1],
+			);
+			if (idx === -1) idx = images.length - 1;
+
+			const segStart = boundaries[idx];
+			const segDur = boundaries[idx + 1] - segStart;
+			const local = time - segStart;
+			const progress = Math.min(1, local / segDur);
+
+			if (idx > 0 && local < CROSSFADE) {
+				drawPanningImage(ctx, images[idx - 1], 1, 1);
+				drawPanningImage(ctx, images[idx], progress, local / CROSSFADE);
+			} else {
+				drawPanningImage(ctx, images[idx], progress, 1);
+			}
+
+			// Degradado para fundir la imagen con el fondo
+			const fadeH = 150;
+			const fade = ctx.createLinearGradient(
+				0,
+				IMAGE_AREA_HEIGHT - fadeH,
+				0,
+				IMAGE_AREA_HEIGHT,
+			);
+			fade.addColorStop(0, "rgba(44, 15, 18, 0)");
+			fade.addColorStop(1, "rgba(44, 15, 18, 1)");
+			ctx.fillStyle = fade;
+			ctx.fillRect(0, IMAGE_AREA_HEIGHT - fadeH, width, fadeH);
+		}
+
 		// Dibujar Título y Subtítulo dinámicos extraídos de essay1.md
+		// Degradado oscuro arriba para que el título se lea sobre la imagen
+		const topFade = ctx.createLinearGradient(0, 0, 0, 380);
+		topFade.addColorStop(0, "rgba(10, 5, 8, 0.6)");
+		topFade.addColorStop(1, "rgba(10, 5, 8, 0)");
+		ctx.fillStyle = topFade;
+		ctx.fillRect(0, 0, width, 380);
+
+		// Título y subtítulo arriba, sobre la imagen
+		ctx.shadowColor = "rgba(0, 0, 0, 0.7)";
+		ctx.shadowBlur = 24;
+		ctx.textAlign = "center";
+
 		ctx.fillStyle = "#f3e7c4";
 		ctx.font = "bold 70px Cinzel, sans-serif";
-		ctx.textAlign = "center";
-		ctx.fillText(scriptTitle, width / 2, 450);
+		ctx.fillText(scriptTitle, width / 2, 170);
 
 		ctx.fillStyle = "#d1b99a";
-		ctx.font = "italic 36px sans-serif";
-		ctx.fillText(scriptSubtitle, width / 2, 600);
+		ctx.font = "italic 40px sans-serif";
+		ctx.fillText(scriptSubtitle, width / 2, 240);
+		ctx.shadowBlur = 0;
+
+		// Barra de progreso: se ilumina conforme avanza el video
+		const videoProgress = Math.min(1, frame / (totalFrames - 1));
+		const pX = 54;
+		const pY = 1180;
+		const pW = width - 108;
+		const pH = 8;
+
+		ctx.save();
+		ctx.globalAlpha = 1;
+		ctx.shadowBlur = 0;
+
+		// Pista apagada
+		ctx.fillStyle = "rgba(227, 194, 122, 0.3)";
+		ctx.fillRect(pX, pY - pH / 2, pW, pH);
+
+		// Parte iluminada, con brillo
+		ctx.shadowColor = "#E3C27A";
+		ctx.shadowBlur = 16;
+		ctx.fillStyle = "#E3C27A";
+		ctx.fillRect(pX, pY - pH / 2, Math.max(pH, pW * videoProgress), pH);
+
+		ctx.restore();
 
 		// Dibujar las 48 barras en espejo (24 por lado) con análisis FFT
 		drawMirroredBars(ctx, levels, vizBox);
-
-		// 3. Dibujar las dos líneas delgadas arriba y abajo de las barras
-		const lineWidthTotal = 400;
-		const lineXStart = (width - lineWidthTotal) / 2;
-		const lineXEnd = width - lineXStart;
-		const barCenterY = vizBox.y + vizBox.height / 2;
-		const topDelimiterY = barCenterY - 200;
-		const bottomDelimiterY = barCenterY + 200;
-
-		ctx.lineWidth = 3; // Grosor de las líneas (delgadas y elegantes)
-		ctx.lineCap = "round";
-		ctx.strokeStyle = "#e6c584"; // Mismo tono dorado de las barras
-
-		// Línea superior
-		ctx.beginPath();
-		ctx.moveTo(lineXStart, topDelimiterY);
-		ctx.lineTo(lineXEnd, topDelimiterY);
-		ctx.stroke();
-
-		// Línea inferior
-		ctx.beginPath();
-		ctx.moveTo(lineXStart, bottomDelimiterY);
-		ctx.lineTo(lineXEnd, bottomDelimiterY);
-		ctx.stroke();
 
 		// Dibujar Subtítulos sincronizados palabra por palabra
 		const activeGroup = groups.find(
@@ -347,7 +440,7 @@ async function main() {
 			ctx.textAlign = "center";
 
 			// Coordenada Y donde dejaste tu subtítulo (por ejemplo, 600 o más abajo según prefieras)
-			const subY = 1350; // O el valor de Y que estés usando actualmente
+			const subY = 1700; // O el valor de Y que estés usando actualmente
 
 			// Medir el ancho total del grupo para alinear las palabras una al lado de la otra
 			// O iterar dibujando cada palabra con su propio color según el tiempo 'time'

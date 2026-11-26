@@ -8,3 +8,5 @@ output/
 *.mp4
 __pycache__/
 *.pyc
+assets/images/
+scripts/hazElTrabajo.md

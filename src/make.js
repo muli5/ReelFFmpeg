@@ -7,9 +7,9 @@ const FRONT_MATTER = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/;
 
 async function main() {
 	// 1. Leer el guion desde la carpeta scripts
-	const scriptPath = path.resolve("scripts/essay1.md");
+	const scriptPath = path.resolve("scripts/hazElTrabajo.md");
 	if (!existsSync(scriptPath)) {
-		console.error("No se encontró el archivo scripts/essay1.md");
+		console.error("No se encontró el archivo scripts/hazElTrabajo.md");
 		process.exit(1);
 	}
 
@@ -30,7 +30,10 @@ async function main() {
 	console.log("Generando audio y marcas de tiempo con ElevenLabs...");
 
 	// Usamos la voz prediseñada 'George' (JBFqnCBsd6RMkjVDRZzb) o puedes cambiar el ID
-	const voiceId = "JBFqnCBsd6RMkjVDRZzb";
+	//const voiceId = "JBFqnCBsd6RMkjVDRZzb";
+
+	// Voice selected for Discipline series.
+	const voiceId = "HIGUfNOdjuWQwwapnTRW";
 
 	const response = await client.textToSpeech.convertWithTimestamps(voiceId, {
 		text: textContent,
@@ -48,11 +51,11 @@ async function main() {
 
 	// Convertir el audio base64 a Buffer y guardarlo
 	const audioBuffer = Buffer.from(response.audioBase64, "base64");
-	await writeFile(path.join(outputDir, "essay1.mp3"), audioBuffer);
+	await writeFile(path.join(outputDir, "hazElTrabajo.mp3"), audioBuffer);
 
 	// Guardar la alineación/marcas de tiempo de las palabras y caracteres
 	await writeFile(
-		path.join(outputDir, "essay1.alignment.json"),
+		path.join(outputDir, "hazElTrabajo.alignment.json"),
 		JSON.stringify(response.alignment, null, 2),
 	);
 
